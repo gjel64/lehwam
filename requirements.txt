@@ -10,8 +10,12 @@ hdf5plugin==7.1.0
 hydra-core==1.4.0rc3
 matplotlib              # plots of the runs (scripts/plot.py)
 
+# --- data (scripts/prepare_pusht.py)
+zstandard               # decompress pusht.h5.zst when the zstd CLI is not installed
+
 # --- benchmark (as LeWAM)
 stable-worldmodel==0.1.1
+opencv-python-headless  # imported by stable_worldmodel, only in its [env] extra
 pygame
 pymunk
 shapely
