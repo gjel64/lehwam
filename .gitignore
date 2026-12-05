@@ -3,3 +3,4 @@ outputs/
 data/*
 checkpoints/
 .vscode/
+paper/

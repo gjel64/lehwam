@@ -1,33 +1,44 @@
-"""
-Download LeWAM's Push-T, keep only the episodes long enough for the hierarchy, and build the files the training reads.
+"""Download the LeWAM Push-T dataset, keep the episodes that are long enough for the hierarchy, and build the files
+that the training reads.
 
-    python scripts/prepare_pusht.py                                 # auto : PushT 125 if it fits in RAM, else PushT 200
-    python scripts/prepare_pusht.py --horizon 200                   # PushT 200 : episodes > 200 steps
-    python scripts/prepare_pusht.py --full_h5 /path/to/pusht.h5     # already downloaded + decompressed somewhere
-    python scripts/prepare_pusht.py --cleanup                       # delete pusht.h5.zst / pusht.h5 once used
+Usage:
+    python scripts/prepare_pusht.py                                 # auto: pusht125 if it fits in RAM, else pusht200
+    python scripts/prepare_pusht.py --horizon 200                   # pusht200: episodes with at least 201 frames
+    python scripts/prepare_pusht.py --full_h5 /path/to/pusht.h5     # use a pusht.h5 that is already decompressed
+    python scripts/prepare_pusht.py --horizon 200 --full_h5 data/pusht125.h5   # pusht200 from pusht125, no download
+    python scripts/prepare_pusht.py --cleanup                       # delete pusht.h5.zst and pusht.h5 after use
 
-Steps (each one is skipped if its output exists, so the script can be relaunched after a crash) :
-    1. download pusht.h5.zst (13.8 GB) from HF LeWAM/lewam-pusht   -> <data_dir>/raw/pusht.h5.zst
-    2. decompress it with zstd (46.3 GB)                           -> <data_dir>/raw/pusht.h5
-    3. keep the episodes with ep_len >= H + 1                      -> <data_dir>/pusht<H>.h5
-       same columns, chunks and compression as the source, written with libver="latest" (swm opens it in SWMR)
-       episode_idx is renumbered from 0 because swm indexes the episodes by their position in ep_offset
-    4. uncompressed frames with scripts/decompress_h5.py           -> <data_dir>/decomp/pusht<H>/pixels.npy
-    5. stats : size, RAM, and how often each level of the hierarchy (Ks of config/train.yaml) gets an unclamped target
+Steps (the script skips a step if its output exists, so you can run it again after a crash):
+    1. Download pusht.h5.zst (13.8 GB) from HF LeWAM/lewam-pusht   -> <data_dir>/raw/pusht.h5.zst
+    2. Decompress it with zstd (46.3 GB, 18685 episodes, 2336736 frames) -> <data_dir>/raw/pusht.h5
+    3. Keep the episodes with ep_len >= H + 1                      -> <data_dir>/pusht<H>.h5
+       Same columns, chunks and compression (blosc) as the source. Written with libver="latest", because swm opens
+       it in SWMR mode. episode_idx starts again from 0, because swm indexes the episodes by their position in ep_offset.
+    4. Write the uncompressed frames with scripts/decompress_h5.py -> <data_dir>/decomp/pusht<H>/pixels.npy
+       (3 x 224 x 224 uint8 = 150528 bytes per frame, about 10x the size of pusht<H>.h5)
+    5. Print stats: size, RAM, and how often each level (Ks of config/train.yaml) gets a target that is not clamped.
 
-Why H + 1 : the long-horizon protocol of LeWAM starts at frame 0 and puts the goal H steps later,
-so an episode is usable at H only if it has at least H + 1 frames (505 episodes for H = 200).
-It also gives the upper levels real targets : with K^n = 125, t + K^n stays in the episode for most starts.
+Why H + 1: the LeWAM long-horizon protocol starts at frame 0 and puts the goal H steps later. So an episode is usable
+at H only if it has at least H + 1 frames (505 episodes for H = 200). Long episodes also give real targets to the
+upper levels: with K^n = 125, t + K^n stays in the episode for most starts.
 
---horizon auto (default) : the training only needs episodes of K^n + 1 = 126 frames (a real target for the top level),
-and the long200 benchmarks of scripts/train_all.sh keep by themselves the episodes >= 201 frames of any subset.
-So the first H of AUTO_HORIZONS whose pixels.npy fits in RAM_FRACTION of the RAM is prepared (more episodes for the
-training), the size being computed from the full h5 before anything is written. train_all.sh takes pusht125 when it
-is prepared, else pusht200. The frames are mapped by DatasetLeHWAM : one copy in RAM for all the runs of the machine.
+--horizon auto (default): the training only needs episodes of K^n + 1 = 126 frames (a real target for the top level).
+The long200 benchmarks of scripts/train_all.sh select the episodes >= 201 frames themselves, in any subset.
+So the script prepares the first H of AUTO_HORIZONS whose pixels.npy fits in RAM_FRACTION of the RAM (more episodes
+for the training). It computes the size from the full h5 before it writes anything.
+train_all.sh uses pusht125 if it is prepared, else pusht200. DatasetLeHWAM maps the frames: all the runs on the
+machine share one copy in RAM.
+The choice looks only at the RAM, not at the disk. pusht125 is selected with about 300 GB of RAM or more (208.9 / 0.7),
+and then needs 231 GB of disk (see below). With less disk: use --horizon 200, or make data/decomp/pusht125 a symlink
+to another disk.
 
-Needs : h5py, hdf5plugin, numpy, omegaconf (requirements.txt) + the zstd CLI (or `pip install zstandard`)
-        + huggingface_hub for the download (otherwise curl is used).
-Peak disk without --cleanup : 13.8 (zst) + 46.3 (h5) + subset h5 + pixels.npy (~19 GB for H = 200).
+Requirements: h5py, hdf5plugin, numpy, omegaconf (requirements.txt), the zstd CLI (or `pip install zstandard`),
+and huggingface_hub for the download (else the script uses curl).
+
+Disk (each step checks the free disk before it writes, and stops without deleting what it already wrote):
+               episodes   frames     pusht<H>.h5   pixels.npy   peak with --cleanup            peak without --cleanup
+    H = 125    8888       1387639    21.8 GB       208.9 GB     231 GB (step 4: h5 + npy)      291 GB (zst + h5 + both)
+    H = 200    505        ~126000    ~2 GB         ~19 GB       60 GB (step 2: zst + h5)       ~81 GB
 """
 
 import argparse
@@ -39,7 +50,7 @@ import sys
 from pathlib import Path
 
 import h5py
-import hdf5plugin  # noqa: F401  the frames are compressed with blosc (plugin filter), for reading and writing
+import hdf5plugin  # noqa: F401  registers the blosc filter, to read and write the h5 frames
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -47,12 +58,13 @@ ROOT = Path(__file__).resolve().parents[1]
 REPO = "LeWAM/lewam-pusht"
 ZST_NAME = "pusht.h5.zst"
 URL = f"https://huggingface.co/datasets/{REPO}/resolve/main/{ZST_NAME}"
-ZST_BYTES = 13_804_466_582  # sizes of the HF file and of its decompressed h5 (zstd frame header), for the disk checks
+# size of the HF file and of its decompressed h5 (from the zstd frame header), for the disk checks
+ZST_BYTES = 13_804_466_582
 H5_BYTES = 46_300_921_856
-SMALL_COLUMN_BYTES = 2 << 30  # columns smaller than this are read at once, the others (pixels) episode by episode
+SMALL_COLUMN_BYTES = 2 << 30  # columns up to this size are read in one go, larger ones (pixels) episode by episode
 EPISODE_COLUMNS = ("episode_idx", "ep_idx")  # per-step episode id, renumbered in the subset
-AUTO_HORIZONS = (125, 200)  # --horizon auto : the first one whose pixels.npy fits in RAM_FRACTION of the RAM
-RAM_FRACTION = 0.7          # the rest : batches in flight of the dataloaders (~5 GB per run), CUDA, the OS
+AUTO_HORIZONS = (125, 200)  # --horizon auto: the first one whose pixels.npy fits in RAM_FRACTION of the RAM
+RAM_FRACTION = 0.7          # the rest is for the DataLoader batches in flight (~5 GB per run), CUDA and the OS
 LONG_BENCH_H = 200          # task.goal_offset_steps of the long200 benchmarks of scripts/train_all.sh
 
 
@@ -68,7 +80,7 @@ def gb(n: float) -> str:
 
 
 def show(path: Path) -> str:
-    """Path relative to the repo when inside it (the configs are relative to the repo root)."""
+    """Return the path relative to the repo root if it is in the repo. The configs use paths relative to the repo root."""
     try:
         return str(path.resolve().relative_to(ROOT))
     except ValueError:
@@ -76,6 +88,7 @@ def show(path: Path) -> str:
 
 
 def check_disk(directory: Path, needed: int, what: str) -> None:
+    """Exit if `needed` bytes do not fit in `directory`."""
     free = shutil.disk_usage(directory).free
     log(f"{what}: {gb(needed)} needed in {directory} ({gb(free)} free)")
     if needed > free:
@@ -83,6 +96,7 @@ def check_disk(directory: Path, needed: int, what: str) -> None:
 
 
 def total_ram() -> int | None:
+    """Total RAM in bytes, or None if unknown."""
     try:
         return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
     except (ValueError, OSError, AttributeError):
@@ -90,6 +104,7 @@ def total_ram() -> int | None:
 
 
 def load_ks(config: Path) -> list[int]:
+    """Read data.Ks from the train config."""
     from omegaconf import OmegaConf
     return [int(k) for k in OmegaConf.load(config).data.Ks]
 
@@ -98,12 +113,13 @@ def load_ks(config: Path) -> list[int]:
 
 
 def download(dst: Path) -> None:
+    """Step 1: download the archive to dst, with huggingface_hub or curl. Skip if dst exists."""
     if dst.exists():
         log(f"{dst.name} already there, skip download")
         return
     dst.parent.mkdir(parents=True, exist_ok=True)
     partial = dst.with_name(dst.name + ".partial")
-    done = partial.stat().st_size if partial.exists() else 0  # curl resumes it
+    done = partial.stat().st_size if partial.exists() else 0  # curl resumes the partial file
     check_disk(dst.parent, ZST_BYTES - done, "download")
     try:
         from huggingface_hub import hf_hub_download
@@ -111,7 +127,7 @@ def download(dst: Path) -> None:
         hf_hub_download = None
 
     if hf_hub_download is not None:
-        # resumable, the file only appears at local_dir/ZST_NAME once complete
+        # resumable. The file appears at local_dir/ZST_NAME only when it is complete.
         hf_hub_download(repo_id=REPO, filename=ZST_NAME, repo_type="dataset", local_dir=dst.parent)
     else:
         log("huggingface_hub not installed, downloading with curl")
@@ -124,6 +140,7 @@ def download(dst: Path) -> None:
 
 
 def decompress_zst(src: Path, dst: Path, cleanup: bool) -> None:
+    """Step 2: decompress src to dst with zstd. Skip if dst exists. With cleanup, delete src after."""
     if dst.exists():
         log(f"{dst.name} already there, skip zstd")
         return
@@ -136,7 +153,7 @@ def decompress_zst(src: Path, dst: Path, cleanup: bool) -> None:
     else:
         import zstandard  # pip install zstandard
         with open(src, "rb") as fi, open(partial, "wb") as fo:
-            # window of 2^27 (--long=27) > default limit of some builds
+            # the archive uses a 2^27 window (--long=27), larger than the default limit of some builds
             zstandard.ZstdDecompressor(max_window_size=1 << 31).copy_stream(fi, fo, read_size=1 << 24, write_size=1 << 24)
     os.replace(partial, dst)
     if cleanup:
@@ -145,7 +162,7 @@ def decompress_zst(src: Path, dst: Path, cleanup: bool) -> None:
 
 
 def get_full(full: Path, data_dir: Path, args) -> None:
-    """steps 1-2 : the full decompressed h5 (downloaded + zstd -d, unless --full_h5 is given)"""
+    """Steps 1-2: get the full decompressed h5 (download + zstd -d). With --full_h5, only check that the file exists."""
     if full.exists():
         return
     if args.full_h5 is not None:
@@ -159,10 +176,11 @@ def get_full(full: Path, data_dir: Path, args) -> None:
 
 
 def choose_horizon(full: Path) -> int:
-    """--horizon auto : the smallest H of AUTO_HORIZONS (= the most episodes) whose pixels.npy fits in RAM_FRACTION of the RAM"""
+    """--horizon auto: return the smallest H of AUTO_HORIZONS (the most episodes) whose pixels.npy fits in RAM_FRACTION
+    of the RAM. If none fits, return the last one."""
     with h5py.File(full, "r") as f:
         ep_len = f["ep_len"][:].reshape(-1).astype(np.int64)
-        frame_bytes = int(np.prod(f["pixels"].shape[1:]))  # uint8
+        frame_bytes = int(np.prod(f["pixels"].shape[1:]))  # uint8: 1 byte per value
     ram = total_ram()
     budget = RAM_FRACTION * ram if ram else None
     log("--horizon auto : " + (f"{gb(budget)} for pixels.npy ({RAM_FRACTION:.0%} of the {gb(ram)} of RAM)" if ram
@@ -179,9 +197,8 @@ def choose_horizon(full: Path) -> int:
     return AUTO_HORIZONS[-1]
 
 
-
 def create_like(dst: h5py.File, name: str, src: h5py.Dataset, n: int) -> h5py.Dataset:
-    """Empty dataset of n rows with the dtype, chunks and filters (blosc, ...) of src."""
+    """Create an empty dataset of n rows with the dtype, chunks and filters (blosc, ...) of src."""
     shape = (n, *src.shape[1:])
     dcpl = src.id.get_create_plist()
     chunked = dcpl.get_layout() == h5py.h5d.CHUNKED
@@ -194,7 +211,7 @@ def create_like(dst: h5py.File, name: str, src: h5py.Dataset, n: int) -> h5py.Da
 
 
 def copy_rows(src: h5py.Dataset, dst: h5py.Dataset, offs: np.ndarray, lens: np.ndarray, rows: np.ndarray) -> None:
-    """dst = rows of the kept episodes of src, in order."""
+    """Copy the rows of the kept episodes from src to dst, in order."""
     if src.nbytes <= SMALL_COLUMN_BYTES:
         dst[...] = src[:][rows]
         return
@@ -208,6 +225,7 @@ def copy_rows(src: h5py.Dataset, dst: h5py.Dataset, offs: np.ndarray, lens: np.n
 
 
 def make_subset(full: Path, out: Path, min_len: int) -> None:
+    """Step 3: write the episodes of full with at least min_len frames to out. Skip if out exists."""
     if out.exists():
         with h5py.File(out, "r") as f:
             if int(f.attrs.get("min_len", -1)) != min_len:
@@ -269,6 +287,8 @@ def make_subset(full: Path, out: Path, min_len: int) -> None:
 
 
 def decompress_frames(h5: Path, decomp_dir: Path) -> Path:
+    """Step 4: write <decomp_dir>/<h5 stem>/pixels.npy with scripts/decompress_h5.py. Skip if meta.json shows that
+    it comes from this h5 and has all its frames."""
     npy_dir = decomp_dir / h5.stem
     meta = npy_dir / "meta.json"
     with h5py.File(h5, "r") as f:
@@ -287,12 +307,16 @@ def decompress_frames(h5: Path, decomp_dir: Path) -> Path:
 
 
 def coverage(ep_len: np.ndarray, Ks: list[int]) -> list[tuple[float, float]]:
-    """
-    over the training starts of DatasetLeHWAM (t in [0, n - K^0) of each episode), for each level i :
-        - % of starts with t + K^i inside the episode (next-state target not clamped)
-        - % of starts whose goal range is not clamped :
-              i < n : t_g in [t + K^i, t + K^{i+1}]  -> needs K^{i+1} frames left
-              top   : t_g in [t + K^n, end]          -> needs K^n frames left
+    """Measure how often each level gets targets that are not clamped.
+
+    The starts are the training starts of DatasetLeHWAM (t in [0, n - K^0) of each episode).
+
+    Returns:
+        For each level i, two percentages of the starts:
+            - starts with t + K^i in the episode (the next-state target is not clamped)
+            - starts whose goal range is not clamped:
+                  i < n: t_g in [t + K^i, t + K^{i+1}], needs K^{i+1} frames left
+                  top:   t_g in [t + K^n, end], needs K^n frames left
     """
     ftt = np.concatenate([n - 1 - np.arange(max(0, n - Ks[0])) for n in ep_len])  # frames left after t
     out = []
@@ -303,6 +327,7 @@ def coverage(ep_len: np.ndarray, Ks: list[int]) -> list[tuple[float, float]]:
 
 
 def report(full: Path | None, out: Path, npy: Path, Ks: list[int], horizon: int) -> None:
+    """Step 5: print the stats, then the commands to train and to benchmark."""
     with h5py.File(out, "r") as f:
         ep_len = f["ep_len"][:].reshape(-1).astype(np.int64)
     full_len = None
@@ -348,14 +373,14 @@ def report(full: Path | None, out: Path, npy: Path, Ks: list[int], horizon: int)
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--horizon", type=lambda s: s if s == "auto" else int(s), default="auto",
-                   help=f"H : keep the episodes with at least H + 1 frames, "
-                        f"auto : the first of {AUTO_HORIZONS} whose frames fit in RAM (default)")
-    p.add_argument("--data_dir", type=Path, default=ROOT / "data", help="raw/, pusht<H>.h5 and decomp/ go here")
+                   help=f"H: keep the episodes with at least H + 1 frames. "
+                        f"auto (default): the first H of {AUTO_HORIZONS} whose frames fit in RAM")
+    p.add_argument("--data_dir", type=Path, default=ROOT / "data", help="dir for raw/, pusht<H>.h5 and decomp/")
     p.add_argument("--full_h5", type=Path, default=None,
-                   help="an already decompressed pusht.h5 (skips the download and zstd, never deleted)")
-    p.add_argument("--config", type=Path, default=ROOT / "config" / "train.yaml", help="to read Ks for the stats")
+                   help="a pusht.h5 that is already decompressed (skips the download and zstd, never deleted)")
+    p.add_argument("--config", type=Path, default=ROOT / "config" / "train.yaml", help="train config, to read Ks for the stats")
     p.add_argument("--cleanup", action="store_true",
-                   help="delete pusht.h5.zst after zstd and the downloaded pusht.h5 after the subset")
+                   help="delete pusht.h5.zst after step 2, and the downloaded pusht.h5 after step 3")
     return p.parse_args()
 
 
@@ -368,7 +393,7 @@ def main():
 
     horizon = args.horizon
     if horizon == "auto":
-        if (data_dir / f"pusht{AUTO_HORIZONS[0]}.h5").exists(): # chosen by a previous launch (its full h5 may be deleted)
+        if (data_dir / f"pusht{AUTO_HORIZONS[0]}.h5").exists(): # a previous launch chose it (its full h5 may be deleted)
             horizon = AUTO_HORIZONS[0]
             log(f"--horizon auto : pusht{horizon}.h5 already there")
         else:

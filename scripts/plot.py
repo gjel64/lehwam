@@ -1,13 +1,14 @@
-"""
-Plots of the runs (png) :
-    <run>/plots/train.png    losses of every level, SIGReg, z std, lr per epoch     (train.py redraws it after each epoch)
-    <run>/plots/bench.png    success rate of each benchmark of the run              (benchmark.py redraws it after each benchmark)
-    <root>/plots/bench.png   success rate of every run x every benchmark            (from <root>/results.csv, idem)
+"""Plot the training curves and the benchmark results of the runs (PNG).
 
-    python scripts/plot.py                              # every run of checkpoints/ + checkpoints/results.csv
-    python scripts/plot.py checkpoints/lehwam_3lvl      # one run (+ the benchmarks of results.csv next to it)
+    <run>/plots/train.png    losses of every level, SIGReg, z std and lr per epoch   (train.py, after each epoch)
+    <run>/plots/bench.png    success rate of each benchmark of the run              (benchmark.py, after each benchmark)
+    <root>/plots/bench.png   success rate of every run x every benchmark            (benchmark.py, from <root>/results.csv)
 
-Colors : validated palette of the dataviz reference (categorical slots 1-2, blue sequential ramp, chrome).
+Usage:
+    python scripts/plot.py                              # every run in checkpoints/ + checkpoints/results.csv
+    python scripts/plot.py checkpoints/lehwam_3lvl      # one run (+ its benchmarks in checkpoints/results.csv)
+
+Colors: 2 categorical colors (train, eval), a blue sequential ramp (heatmap), neutral colors for text, grid and axes.
 """
 
 import csv
@@ -24,14 +25,15 @@ from matplotlib.ticker import LogFormatter, MaxNLocator
 
 ROOT = Path(__file__).resolve().parents[1]
 
-SLOT1, SLOT2 = "#2a78d6", "#eb6834"   # train / eval (and the bars : one series -> slot 1)
+SLOT1, SLOT2 = "#2a78d6", "#eb6834"   # train, eval. The bars are one series, so they use SLOT1.
+# neutral colors: background, text, secondary text, muted text, grid, axes, empty heatmap cell
 SURFACE, INK, INK2, MUTED, GRID, AXIS, EMPTY = "#fcfcfb", "#0b0b0b", "#52514e", "#898781", "#e1e0d9", "#c3c2b7", "#f0efec"
-BLUES = ["#cde2fb", "#9ec5f4", "#6da7ec", "#3987e5", "#256abf", "#184f95", "#0d366b"]  # sequential, light -> dark
-COLLAPSE_ZSTD = 0.005  # same threshold as train.py
+BLUES = ["#cde2fb", "#9ec5f4", "#6da7ec", "#3987e5", "#256abf", "#184f95", "#0d366b"]  # sequential ramp, light to dark
+COLLAPSE_ZSTD = 0.005  # z std collapse threshold, same as train.py
 
 
 class PlainLogFormatter(LogFormatter):
-    """labels of a log axis as 0.6 instead of 6e-01 (LogFormatter still chooses which ticks get a label)"""
+    """Log-axis labels as 0.6, not 6e-01. LogFormatter still selects which ticks get a label."""
     def _num_to_string(self, x, vmin, vmax):
         return f"{x:g}"
 
@@ -50,7 +52,7 @@ plt.rcParams.update({
 
 
 def _save(fig, out):
-    """write then rename : a png being read (or a run killed while plotting) is never half written"""
+    """Write to a temp file, then rename it. A reader (or a run killed during the plot) never sees a half-written PNG."""
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_name(out.stem + ".tmp.png")
@@ -60,7 +62,10 @@ def _save(fig, out):
 
 
 def _per_epoch(values, sizes):
-    """logs[key] of train.py : epochs x batches x (scalar | list) -> (n_epochs, k), mean over the batches weighted by their size"""
+    """Average logs[key] of train.py over the batches of each epoch, weighted by batch size.
+
+    epochs x batches x (scalar | list) -> (n_epochs, k). Missing values are NaN.
+    """
     rows = []
     for v, n in zip(values, sizes):
         rows.append(np.average(np.asarray(v, dtype=float).reshape(len(v), -1), axis=0, weights=n[:len(v)]) if len(v) else None)
@@ -76,17 +81,26 @@ def _per_epoch(values, sizes):
 
 
 def plot_train(logs, out, title="", Ks=None):
-    """
-    logs : logs of train.py (latest.pt["logs"]), train vs eval, x = epoch
-    top row : total loss, criterion of best.pt (sum of the eval MSE of every level, as train.py), lr
-    one row per level : next state MSE, flow MSE (actions at level 0, sub-goals above), SIGReg, z std
-    MSE order of leHWAM.forward : [l0 state, l0 action, top state, top flow, top-1 state, top-1 flow, ...]
-    SIGReg, zstd : [level 0, ..., level n] (older logs : the sum of the SIGReg and the z std of level 0 only)
+    """Plot the train and eval curves per epoch.
+
+    Args:
+        logs: logs of train.py (latest.pt["logs"]).
+        out: output PNG path.
+        title: figure title.
+        Ks: step of each level, shown in the panel titles.
+
+    Layout:
+        - top row: total loss, best.pt criterion (sum of the eval MSE of every level, as in train.py), lr
+        - one row per level: next-state MSE, flow MSE (actions at level 0, sub-goals above), SIGReg, z std
+
+    Order of the logged values:
+        - MSE (from leHWAM.forward): [l0 state, l0 action, top state, top flow, top-1 state, top-1 flow, ...]
+        - SIGReg, z std: [level 0, ..., level n]. Older logs have the SIGReg sum and the z std of level 0 only.
     """
     t_mse, e_mse = _per_epoch(logs["t_mse"], logs["t_n"]), _per_epoch(logs["e_mse"], logs["e_n"])
     t_sig, e_sig = _per_epoch(logs["t_sigreg"], logs["t_n"]), _per_epoch(logs["e_sigreg"], logs["e_n"])
     t_z, e_z = _per_epoch(logs["t_zstd"], logs["t_n"]), _per_epoch(logs["e_zstd"], logs["e_n"])
-    n = (t_mse.shape[1] - 2) // 2   # nb of levels above LeWAM
+    n = (t_mse.shape[1] - 2) // 2   # number of levels above LeWAM
     Ks = list(Ks) if Ks is not None else []
     k_of = lambda L: f" (K={Ks[L]})" if L < len(Ks) else ""
     lr = np.array([v[0] if len(v) else np.nan for v in logs["lr"]], dtype=float)
@@ -113,10 +127,10 @@ def plot_train(logs, out, title="", Ks=None):
     fig, axes = plt.subplot_mosaic(mosaic, figsize=(15, 2.3 * (n + 2) + 0.6), sharex=True, layout="constrained")
 
     epochs = np.arange(len(t_mse))
-    marker = "o" if len(epochs) < 3 else None # a line needs 2 points
+    marker = "o" if len(epochs) < 3 else None # show markers: a line needs at least 2 points
     for key, ax in axes.items():
         ax.xaxis.set_major_locator(MaxNLocator(integer=True))
-        if key not in panels: # older logs
+        if key not in panels: # not in older logs
             ax.text(0.5, 0.5, "not logged in this run", transform=ax.transAxes, ha="center", va="center", color=MUTED)
             ax.set_yticks([])
             ax.grid(False)
@@ -132,15 +146,15 @@ def plot_train(logs, out, title="", Ks=None):
             ax.yaxis.set_major_formatter(PlainLogFormatter())
             ax.yaxis.set_minor_formatter(PlainLogFormatter(labelOnlyBase=False))
         if key.startswith("z"):
-            ax.axhline(COLLAPSE_ZSTD, color=MUTED, linewidth=0.8, linestyle="--") # threshold of the collapse check
+            ax.axhline(COLLAPSE_ZSTD, color=MUTED, linewidth=0.8, linestyle="--") # collapse threshold
         ax.set_title(name)
 
-    # lr in 1e-4 units, best.pt (lowest eval criterion, as train.py)
-    axes["lr"].ticklabel_format(axis="y", style="sci", scilimits=(0, 0))
+    axes["lr"].ticklabel_format(axis="y", style="sci", scilimits=(0, 0)) # lr in scientific notation (e.g. x 1e-4)
+    # Mark best.pt: the lowest eval criterion, as in train.py
     crit = panels["crit"][2]
     if np.isfinite(crit).any():
         b = int(np.nanargmin(crit))
-        left = b <= (len(epochs) - 1) / 2 # the label goes toward the middle of the panel
+        left = b <= (len(epochs) - 1) / 2 # put the label toward the middle of the panel
         axes["crit"].plot(b, crit[b], "o", color=SLOT2, ms=6, mec=SURFACE, mew=1.5, zorder=3)
         axes["crit"].annotate(f"best.pt, epoch {b}", (b, crit[b]), xytext=(6 if left else -6, 8), textcoords="offset points",
                               ha="left" if left else "right", va="bottom", color=INK2, fontsize=8)
@@ -153,7 +167,7 @@ def plot_train(logs, out, title="", Ks=None):
 
 
 def plot_run(run_dir):
-    """redraw <run>/plots/train.png from <run>/latest.pt"""
+    """Redraw <run>/plots/train.png from <run>/latest.pt."""
     import torch
     run_dir = Path(run_dir)
     s = torch.load(run_dir / "latest.pt", map_location="cpu")
@@ -165,24 +179,30 @@ def plot_run(run_dir):
 
 
 def read_results(csv_path):
-    """rows of results.csv (benchmark.py), the last one of each (run, bench) : a redone benchmark replaces the old one"""
+    """Read results.csv (written by benchmark.py). Keep the last row of each (run, bench).
+
+    So a redone benchmark replaces the old one.
+    """
     with open(csv_path, newline="") as f:
-        rows = [r for r in csv.DictReader(f) if None not in r.values()] # a line being written by another process
+        rows = [r for r in csv.DictReader(f) if None not in r.values()] # skip a line that another process is writing
     last = {}
     for r in rows:
-        last[(r["run"], r["bench"])] = r # the key keeps the position of its first line
+        last[(r["run"], r["bench"])] = r # each key keeps the position of its first row
     return list(last.values())
 
 
 def _ci95(rows):
-    """95% interval of a success rate measured on num_eval episodes (normal approximation of the binomial), in %"""
+    """Half-width of the 95% interval of each success rate, in %.
+
+    Normal approximation of the binomial on num_eval episodes.
+    """
     p = np.array([float(r["success_rate"]) for r in rows]) / 100
     n = np.array([int(r["num_eval"]) for r in rows])
     return 100 * 1.96 * np.sqrt(p * (1 - p) / n)
 
 
 def plot_bench_run(rows, out, title=""):
-    """success rate of each benchmark of one run, one panel per protocol (goal distance, start)"""
+    """Plot the success rate of each benchmark of one run. One panel per protocol (goal distance, start type)."""
     groups = {}
     for r in rows:
         groups.setdefault((int(r["goal_offset_steps"]), r["random_start"] == "True"), []).append(r)
@@ -191,7 +211,7 @@ def plot_bench_run(rows, out, title=""):
     for ax, ((goal, random_start), g) in zip(axes[0], groups.items()):
         y = -np.arange(len(g))
         sr, ci = np.array([float(r["success_rate"]) for r in g]), _ci95(g)
-        xerr = [np.minimum(ci, sr), np.minimum(ci, 100 - sr)] # interval kept inside [0, 100] %
+        xerr = [np.minimum(ci, sr), np.minimum(ci, 100 - sr)] # clip the interval to [0, 100] %
         ax.barh(y, sr, height=0.6, color=SLOT1, xerr=xerr, error_kw=dict(ecolor=INK2, elinewidth=1, capsize=3))
         for yi, s, c in zip(y, sr, ci):
             ax.text(min(s + c, 100) + 2, yi, f"{s:.0f}%", va="center", color=INK, fontsize=9)
@@ -208,7 +228,10 @@ def plot_bench_run(rows, out, title=""):
 
 
 def plot_bench_all(rows, out):
-    """success rate of every run x every benchmark (runs sorted by name, benchmarks in the order of results.csv)"""
+    """Plot the success rate of every run x every benchmark as a heatmap.
+
+    Runs are sorted by name. Benchmarks keep the order of results.csv.
+    """
     runs = sorted({r["run"] for r in rows})
     benches = list(dict.fromkeys(r["bench"] for r in rows))
     M = np.full((len(runs), len(benches)), np.nan)
@@ -240,7 +263,7 @@ def plot_bench_all(rows, out):
 
 
 def plot_benches(csv_path):
-    """<root>/plots/bench.png + <root>/<run>/plots/bench.png of every run of <root>/results.csv"""
+    """Redraw <root>/plots/bench.png, and <root>/<run>/plots/bench.png for each run of <root>/results.csv that has a dir."""
     csv_path = Path(csv_path)
     rows = read_results(csv_path)
     if not rows:
