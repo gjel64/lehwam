@@ -1,5 +1,7 @@
 # LeHWAM
 
+## Hierarchical World–Action Models with Recursive Latent Subgoal Flows
+
 Hierarchical extension of LeWAM. Training and benchmarks on Push-T.
 Run every command from the repo root.
 
@@ -8,7 +10,7 @@ Run every command from the repo root.
 With [uv](https://docs.astral.sh/uv/) (to install it: `curl -LsSf https://astral.sh/uv/install.sh | sh`):
 
 ```bash
-uv venv --python 3.13          # creates .venv/ in the repo (ignored by git), downloads python 3.13 if necessary
+uv venv --python 3.13
 source .venv/bin/activate
 uv pip install -r requirements.txt --torch-backend=auto   # installs the torch wheel that matches the CUDA driver
 python -c "import torch; print(torch.cuda.is_available(), torch.version.cuda)"   # must print True
@@ -62,7 +64,9 @@ Each run also needs about 0.3 GB of disk for its checkpoints (`latest.pt` with t
 
 ## 3. Train and benchmark every run
 
-Set the runs, benchmarks and GPUs at the top of `scripts/train_all.sh` (`GPUS`, `RUNS`, `BENCHS`, `COMMON`).
+Set the runs, seeds, benchmarks and GPUs at the top of `scripts/train_all.sh` (`GPUS`, `RUNS`, `SEEDS`, `BENCHS`,
+`COMMON`). Each run is trained once per seed: `checkpoints/<run>/` for the first seed, `checkpoints/<run>_s<seed>/`
+for the others. Every seed uses the same train/val episodes (`data.split_seed`).
 Activate the venv first (`source .venv/bin/activate`), or set `PYTHON=.venv/bin/python` in the script.
 
 ```bash
@@ -104,5 +108,9 @@ python scripts/benchmark.py data.path_h5p=data/pusht125.h5 data.ckpt_path=checkp
 ## 5. GPU memory
 
 At batch 128 in fp32, the training needs about 23 GB of activations with 3 levels (about 12 GB with 1 level).
-`gradient_based` with 200 envs × k=32 needs up to about 17 GB. On a 24 GB GPU, add `train.batch_size=64` to `COMMON`
-in `scripts/train_all.sh`.
+On a 24 GB GPU, add `train.batch_size=64` to `COMMON` in `scripts/train_all.sh`.
+
+`gradient_based` optimizes 200 envs × k=32 = 6,400 plans. It runs the forward/backward of the plans in chunks of
+`model.planning.gd_chunk` (default 1,600), with the same result. All 6,400 plans at once (`gd_chunk=0`) need about
+17 GB with 5 chunks of rollout, and more than 44 GB with the 10 chunks of LeWAM alone on Long-200 (OOM). If a
+benchmark runs out of memory, lower `gd_chunk`.

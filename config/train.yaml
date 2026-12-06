@@ -4,6 +4,7 @@ data:
   num_workers: 8
   ckpt_path: "checkpoints/"
   eval_part: 0.1 # training part = 1-eval_part
+  split_seed: 42 # train/val split of the episodes, the same for every train.seed (42 : split of the first runs)
   Ks: [5, 25, 125]
 
 train:
@@ -33,4 +34,5 @@ model:
     lr_for_gd: 0.05
     lambda_prox: 0.01
     a_max: 3.0
+    gd_chunk: 1600 # gradient_based : plans per forward/backward (memory), same result. 0 = all the B*k plans at once
     n_heuler_step: 8

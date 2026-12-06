@@ -55,6 +55,7 @@ class leWAM(nn.Module):
         self.lr_for_gd = cfg.planning.lr_for_gd
         self.lambda_prox = cfg.planning.lambda_prox
         self.a_max = cfg.planning.a_max
+        self.gd_chunk = int(cfg.planning.get("gd_chunk") or 0) # 0 : all the plans in one forward/backward
 
         # SIGReg
         self.sigreg = SIGReg()
@@ -364,6 +365,39 @@ class leWAM(nn.Module):
         return preds, x[torch.arange(B, device=x.device), best]   # (B, 5*n_steps, act_dim)
 
 
+    def _gd_cost(self, actions, z_history, z_goal, z_next, mask, zero_mask, h_norm, steps_to_goal, encode_up=None):
+        """
+        roll out N plans in the latent dynamics and give the cost of each plan (used by _gradient_based)
+
+        actions       : (n_steps, N, 10, act_dim)  only the first 5 actions of each chunk are executed
+        z_history     : (N, 2, z_dim)
+        z_goal        : (N, 1, d_goal)
+        steps_to_goal : (N,)                      the cost is taken after steps_to_goal chunks
+        -> (N,) MSE between the latent reached and the goal
+        """
+        N = actions.shape[1]
+        preds = [] # keep the predictions to get the cost
+        for j in range(actions.shape[0]):
+            h = (h_norm - j / self.h_max).clamp(min=1/self.h_max)
+            m = mask if j == 0 else zero_mask # passed first iter theres aren't any padding left
+
+            # cat predicted actions to zeros, because we only need the next chunk
+            action = torch.cat([actions[j, :, :5], torch.zeros(N, 10, self.act_dim, device=actions.device)], dim=1)
+            z_action = self.encoder.encode_act(action)
+
+            tokens = self.predictor_adaptor(z_history, z_goal, z_next, z_action, "full")
+
+            _, z_pred = self.MoT(tokens, m, torch.ones(N, device=actions.device), h) # (N, 1, z_dim)
+            preds.append(z_pred[:, 0])
+            z_history = torch.cat([z_history[:, 1:], z_pred], dim=1) # go to next state (t-5 = t and t = pred_t)
+
+        preds = torch.stack(preds, dim=1) # (N, n_steps, z_dim)
+        z_at_goal = preds[torch.arange(N, device=preds.device), steps_to_goal - 1] # select last z for each plan
+        if encode_up is not None:
+            z_at_goal = encode_up(z_at_goal) # in the space of the goal (level 1)
+        return ((z_at_goal - z_goal[:, 0]) ** 2).mean(-1)
+
+
     def _gradient_based(self, B, z_history, z_goal, z_next, mask, h_norm, encode_up=None):
         """
         generate K possible actions using direct_policy and optimize them {gd_step} times with gradient descent and select the best
@@ -380,61 +414,48 @@ class leWAM(nn.Module):
         n_steps = int(steps_to_goal.max()) # to farthest goal
 
         _, actions = self._rollout(B * K, z_history, z_goal, z_next, mask, h_norm, n_steps) # simulate {n_steps} steps
-        actions = torch.stack(actions, 0) # (n_step, B*K, 10, act_dim)
+        actions = torch.stack(actions, 0).detach() # (n_step, B*K, 10, act_dim), a leaf for Adam
 
+        N = B * K
         actions_cpy = actions.clone()
         best_actions = actions.clone()
-        best_cost = torch.full((B * K,), float("inf"), device=actions.device)
+        best_cost = torch.full((N,), float("inf"), device=actions.device)
 
-        z_hist_cpy = z_history # z_history will move with doing rollout so we keep a backup
         # build a zero-padding mask because after the first step there is no padding
-        zero_mask = attn_mask(torch.zeros(B*K, 2, dtype=torch.bool, device=z_history.device), self.mask) 
-        optimizer = optim.Adam([actions], self.lr_for_gd)
-        cost = None 
+        zero_mask = attn_mask(torch.zeros(N, 2, dtype=torch.bool, device=z_history.device), self.mask)
+        optimizer = optim.Adam([actions], self.lr_for_gd) # Adam only reads actions.grad, built chunk by chunk below
+        chunk = self.gd_chunk if self.gd_chunk > 0 else N
 
-        with torch.enable_grad():
-            actions.requires_grad = True
-            for i in range(self.n_gd_step + 1): # 1 step further to eval
-                z_history = z_hist_cpy
-                z_pred = None
-                preds = [] # keep the predictions to get the cost
-                for j in range(n_steps):
-                    h = (h_norm - j / self.h_max).clamp(min=1/self.h_max)
-                    m = mask if j == 0 else zero_mask # passed first iter theres aren't any padding left 
+        for i in range(self.n_gd_step + 1): # 1 step further to eval
+            last = i == self.n_gd_step # last iteration : only for eval, no gradient
+            cost = torch.empty(N, device=actions.device)
+            grad = None if last else torch.empty_like(actions)
 
-                    # cat predicted actions to zeros, because we only need the next chunk
-                    action = torch.cat([actions[j, :, :5], torch.zeros(B * K, 10, self.act_dim, device=actions.device)], dim=1)
-                    z_action = self.encoder.encode_act(action)
+            # The plans are independent (the loss is a sum over the plans) : the gradient of a chunk of plans is its
+            # slice of the full gradient. Only one chunk keeps its graph in memory, the result does not change.
+            for s in range(0, N, chunk):
+                c = slice(s, s + chunk)
+                with torch.set_grad_enabled(not last):
+                    a = actions[:, c].detach().requires_grad_(not last) # (n_step, n_c, 10, act_dim)
+                    cost_c = self._gd_cost(a, z_history[c], z_goal[c], z_next[c], mask[c], zero_mask[c], h_norm[c],
+                                           steps_to_goal[c], encode_up)
+                    if not last:
+                        loss = cost_c.sum() + self.lambda_prox * ((a - actions_cpy[:, c]) ** 2).sum() # as in LeWAM
+                        grad[:, c] = torch.autograd.grad(loss, a)[0] # not to pollute model during training
+                cost[c] = cost_c.detach()
 
-                    tokens = self.predictor_adaptor(z_history, z_goal, z_next, z_action, "full")
+            # keep the best iterate of each candidate (i = 0 is the sampled plan)
+            better = cost < best_cost
+            best_actions[:, better] = actions[:, better]
+            best_cost[better] = cost[better]
 
-                    _, z_pred = self.MoT(tokens, m, torch.ones(B * K, device=action.device), h) # (B*K, 1, z_dim)
-                    preds.append(z_pred[:, 0])
-                    z_history = torch.cat([z_history[:, 1:], z_pred], dim=1) # go to next state (t-5 = t and t = pred_t)
-                
-                preds = torch.stack(preds, dim=1) # (B*K, n_steps, z_dim)
-                z_at_goal = preds[torch.arange(preds.shape[0]), steps_to_goal - 1] # select last z for each B*K
-                if encode_up is not None:
-                    z_at_goal = encode_up(z_at_goal) # in the space of the goal (level 1)
-                cost = ((z_at_goal - z_goal[:, 0]) ** 2).mean(-1)
+            if last:
+                break # we don't do gradient iteration at last : if we did, cost would be outdated as the actions changed
 
-                # keep the best iterate of each candidate (i = 0 is the sampled plan)
-                with torch.no_grad():
-                    better = cost < best_cost
-                    best_actions[:, better] = actions[:, better]
-                    best_cost[better] = cost[better]
-
-                if i == self.n_gd_step :
-                    break # we don't do gradient iteration at last : only for eval
-                # if we do a last iteration, cost would be outdated as the actions changed
-
-                loss = cost.sum() + self.lambda_prox * ((actions - actions_cpy) ** 2).sum() # as in LeWAM
-                actions.grad = torch.autograd.grad(loss, actions)[0] # not to pollute model during training
-                nn.utils.clip_grad_norm_([actions], 10.0)
-                optimizer.step()
-
-                with torch.no_grad():
-                    actions.clamp_(-self.a_max, self.a_max) # as in LeWAM
+            actions.grad = grad
+            nn.utils.clip_grad_norm_([actions], 10.0) # norm of the full gradient (all the plans), as without chunks
+            optimizer.step()
+            actions.clamp_(-self.a_max, self.a_max) # as in LeWAM
 
         # select only the best of Ks
         best = best_cost.view(B, K).argmin(1)

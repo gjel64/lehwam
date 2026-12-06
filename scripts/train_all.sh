@@ -15,6 +15,12 @@
 #   Markers in checkpoints/<name>/: DONE, or FAILED (crash). The script skips a run with a marker. rm the marker to retry.
 #   If you change the overrides of a run that already started, rm -r checkpoints/<name>. Else the old run resumes.
 #
+# Seeds:
+#   Each line of RUNS is trained once per seed of SEEDS (train.seed). Order: every run with the 1st seed, then every
+#   run with the 2nd seed, ... The 1st seed keeps the name of the run (checkpoints/lewam_1lvl/), the others get the
+#   suffix _s<seed> (checkpoints/lewam_1lvl_s0/). The train/val split (data.split_seed) is the same for every seed.
+#   Do not put train.seed in RUNS: the script adds it.
+#
 # Benchmarks:
 #   checkpoints/<name>/bench/<bench>/: bench.log, results.txt, result.json, DONE or FAILED marker.
 #   One line per benchmark in checkpoints/results.csv (column -s, -t < checkpoints/results.csv).
@@ -55,8 +61,12 @@ RUNS=(
 # "my_run       | model.sigreg_coef=0.1 model.z_below_detach=True train.lr=3e-4 train.epochs=100"
 )
 
+# training seeds (train.seed) of every run. The 1st one keeps the name of the run: 42, the seed of the first runs.
+SEEDS=(42 0 1)
+
 # benchmarks of every finished run: "name | overrides of config/eval.yaml". The overrides of the run are passed too.
 # short: LeWAM protocol (goal 25 steps later, 50 actions). long200: start at frame 0, goal 200 steps later.
+# long200_gb: 25 actions per replan (LeWAM long protocol). long200_gb5: 5 actions per replan, closed loop as the DP.
 BENCH_COMMON=(
   eval.video=False    # with video, swm keeps all the frames of all the envs in RAM (~6 GB for 200 envs x 400 steps)
 )
@@ -68,6 +78,7 @@ BENCHS=(
   "long200_dp   | eval.inference_type=direct_policy            $LONG"
   "long200_pdp  | eval.inference_type=persistent_direct_policy $LONG"
   "long200_gb   | eval.inference_type=gradient_based           $LONG eval.exec_actions=25"
+  "long200_gb5  | eval.inference_type=gradient_based           $LONG eval.exec_actions=5"
 # "short_gb_latest | eval.inference_type=gradient_based eval.ckpt=latest"
 )
 
@@ -83,6 +94,16 @@ CHECK_EVERY=30      # seconds between two checks of the clock and the runs
 cd "$(dirname "$0")/.." || exit 1   # repo root: needed by python -m scripts.train and the relative paths in the configs
 CKPT=checkpoints
 NIGHT=0; [[ ${1:-} == --night ]] && NIGHT=1
+
+# one job per (seed, run), seed by seed: "name | overrides train.seed=<seed>". The 1st seed keeps the name of the run.
+JOBS=()
+for seed in "${SEEDS[@]}"; do
+  for run in "${RUNS[@]}"; do
+    IFS='|' read -r name overrides <<< "$run"; name=${name// /}
+    [[ $seed == "${SEEDS[0]}" ]] || name+="_s$seed"
+    JOBS+=("$name | $overrides train.seed=$seed")
+  done
+done
 
 say() { echo "[$(date '+%a %d/%m %H:%M')] $*"; }
 minutes() { echo $(( 10#${1%:*} * 60 + 10#${1#*:} )); }      # HH:MM -> minutes since 00:00
@@ -174,7 +195,7 @@ worker() {  # gpu: train the unfinished runs and benchmark the finished ones, on
     can_train || say "GPU $gpu : waiting for $NIGHT_START"
     until can_train; do sleep $CHECK_EVERY; done
     todo=0; got=0
-    for run in "${RUNS[@]}"; do   # in order: the benchmarks of a finished run come before the training of the next runs
+    for run in "${JOBS[@]}"; do   # in order: the benchmarks of a finished run come before the training of the next runs
       IFS='|' read -r name overrides <<< "$run"; name=${name// /}
       [[ -e $CKPT/$name/FAILED ]] && continue
       [[ -e $CKPT/$name/DONE ]] && ! bench_todo $name && continue
@@ -194,10 +215,10 @@ worker() {  # gpu: train the unfinished runs and benchmark the finished ones, on
 mkdir -p "$CKPT"
 find "$CKPT" -mindepth 2 -maxdepth 2 -name .running -type d -exec rmdir {} +   # remove the claims of a killed launch
 trap 'trap - INT TERM; say "stop : killing the runs (they will resume from latest.pt)"; kill 0' INT TERM
-say "${#RUNS[@]} runs on GPUs ${GPUS[*]}$( (( NIGHT )) && echo " | --night : $NIGHT_START -> $NIGHT_END, weekend=$WEEKEND")"
+say "${#JOBS[@]} runs (${#RUNS[@]} x seeds ${SEEDS[*]}) on GPUs ${GPUS[*]}$( (( NIGHT )) && echo " | --night : $NIGHT_START -> $NIGHT_END, weekend=$WEEKEND")"
 for gpu in "${GPUS[@]}"; do worker $gpu & done
 wait
-for run in "${RUNS[@]}"; do
+for run in "${JOBS[@]}"; do
   IFS='|' read -r name _ <<< "$run"; name=${name// /}
   failed=$(( $(find "$CKPT/$name/bench" -mindepth 2 -maxdepth 2 -name FAILED 2>/dev/null | wc -l) ))
   say "$name : $( [[ -e $CKPT/$name/FAILED ]] && echo FAILED || echo DONE)$( (( failed )) && echo " ($failed benchmarks FAILED)")"

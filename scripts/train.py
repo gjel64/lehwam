@@ -23,13 +23,13 @@ def train(cfg : DictConfig):
 
     # --- Load config
     model_cfg, train_cfg, data_cfg = cfg["model"], cfg["train"], cfg["data"]
-    torch.manual_seed(train_cfg.seed)
-    np.random.seed(train_cfg.seed)
 
     # --- Load dataset
-    assert len(data_cfg.Ks) == len(model_cfg.emb_dims) # need the same number of layers 
+    assert len(data_cfg.Ks) == len(model_cfg.emb_dims) # need the same number of layers
     ds = DatasetLeHWAM(data_cfg.path_h5p, data_cfg.path_npy, stride=5, Ks=data_cfg.Ks)
-    train_idx, val_idx = ds.split_episodes(data_cfg.eval_part, train_cfg.seed) # whole episodes in eval (not random frames as LeWAM)
+    # whole episodes in eval (not random frames as LeWAM). split_episodes uses its own generator: the split depends on
+    # data.split_seed only, so every train.seed has the same train/val episodes
+    train_idx, val_idx = ds.split_episodes(data_cfg.eval_part, data_cfg.split_seed)
     train_ds, val_ds = Subset(ds, train_idx), Subset(ds, val_idx)
     print(f"[LOG]: {len(train_idx)} train / {len(val_idx)} eval samples ({data_cfg.eval_part:.0%} of the episodes in eval)")
     kw = dict(batch_size=train_cfg.batch_size, num_workers=data_cfg.num_workers, pin_memory=(device.type=="cuda"), 
@@ -38,6 +38,8 @@ def train(cfg : DictConfig):
     val_loader = DataLoader(val_ds, shuffle=False, **kw)
 
     # --- Create model
+    torch.manual_seed(train_cfg.seed) # here we differenciate seeds : init of the model, data order, data sampling
+    np.random.seed(train_cfg.seed)
     model = leHWAM(model_cfg, 2, device, data_cfg.Ks, ds.h_max).to(device)
 
     # --- params
