@@ -54,6 +54,7 @@ COMMON=(
 RUNS=(
   "lewam_1lvl          | data.Ks=[5]          model.emb_dims=[192]"
   "lehwam_2lvl         | data.Ks=[5,25]       model.emb_dims=[192,128]"
+  "lehwam_2lvl_detach  | data.Ks=[5,25]       model.emb_dims=[192,128] model.z_below_detach=True"
   "lehwam_3lvl         | data.Ks=[5,25,125]   model.emb_dims=[192,128,96]"
   "lehwam_3lvl_detach  | data.Ks=[5,25,125]   model.emb_dims=[192,128,96] model.z_below_detach=True"
   "lehwam_2lvl_k50     | data.Ks=[5,50]       model.emb_dims=[192,128]"
@@ -67,10 +68,13 @@ SEEDS=(42 0 1)
 # benchmarks of every finished run: "name | overrides of config/eval.yaml". The overrides of the run are passed too.
 # short: LeWAM protocol (goal 25 steps later, 50 actions). long200: start at frame 0, goal 200 steps later.
 # long200_gb: 25 actions per replan (LeWAM long protocol). long200_gb5: 5 actions per replan, closed loop as the DP.
+# val_*: the same benchmarks on the held-out episodes only (data.split_seed: 50 of the 505 episodes of pusht200), never
+# seen in training. long200 then uses each of them once (50 envs). val_*_latest: with latest.pt, which no val loss selected.
 BENCH_COMMON=(
   eval.video=False    # with video, swm keeps all the frames of all the envs in RAM (~6 GB for 200 envs x 400 steps)
 )
 LONG="eval.random_start=False task.goal_offset_steps=200 task.eval_budget=400"
+VAL="eval.episodes=val"
 BENCHS=(
   "short_dp     | eval.inference_type=direct_policy"
   "short_pdp    | eval.inference_type=persistent_direct_policy"
@@ -79,6 +83,20 @@ BENCHS=(
   "long200_pdp  | eval.inference_type=persistent_direct_policy $LONG"
   "long200_gb   | eval.inference_type=gradient_based           $LONG eval.exec_actions=25"
   "long200_gb5  | eval.inference_type=gradient_based           $LONG eval.exec_actions=5"
+  "val_short_dp           | eval.inference_type=direct_policy            $VAL"
+  "val_short_pdp          | eval.inference_type=persistent_direct_policy $VAL"
+  "val_short_gb           | eval.inference_type=gradient_based           $VAL"
+  "val_long200_dp         | eval.inference_type=direct_policy            $LONG $VAL"
+  "val_long200_pdp        | eval.inference_type=persistent_direct_policy $LONG $VAL"
+  "val_long200_gb         | eval.inference_type=gradient_based           $LONG eval.exec_actions=25 $VAL"
+  "val_long200_gb5        | eval.inference_type=gradient_based           $LONG eval.exec_actions=5 $VAL"
+  "val_short_dp_latest    | eval.inference_type=direct_policy            $VAL eval.ckpt=latest"
+  "val_short_pdp_latest   | eval.inference_type=persistent_direct_policy $VAL eval.ckpt=latest"
+  "val_short_gb_latest    | eval.inference_type=gradient_based           $VAL eval.ckpt=latest"
+  "val_long200_dp_latest  | eval.inference_type=direct_policy            $LONG $VAL eval.ckpt=latest"
+  "val_long200_pdp_latest | eval.inference_type=persistent_direct_policy $LONG $VAL eval.ckpt=latest"
+  "val_long200_gb_latest  | eval.inference_type=gradient_based           $LONG eval.exec_actions=25 $VAL eval.ckpt=latest"
+  "val_long200_gb5_latest | eval.inference_type=gradient_based           $LONG eval.exec_actions=5 $VAL eval.ckpt=latest"
 # "short_gb_latest | eval.inference_type=gradient_based eval.ckpt=latest"
 )
 

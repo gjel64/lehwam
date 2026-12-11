@@ -22,6 +22,22 @@ def warm_page_cache(path, chunk=1 << 26):
     print(f"[LOG]: {path} in the page cache ({n / 1e9:.1f} GB, {time.time() - t:.0f}s)", flush=True)
 
 
+def held_out_episodes(ep_len, stride, eval_part, seed):
+    """Draw the held-out episodes of the train/val split.
+
+    Only the episodes with at least one sample (ep_len > stride) are drawn, in ep_offset order.
+    DatasetLeHWAM.split_episodes (training) and scripts/benchmark.py (eval.episodes=val) both call this function.
+    So the benchmark uses exactly the episodes that the training never saw.
+
+    Returns:
+        positions in ep_offset (= episode_idx of the h5) of the held-out episodes, eval_part of them (at least 1).
+    """
+    kept = np.nonzero(np.asarray(ep_len).reshape(-1) > stride)[0]
+    n_eval = max(1, round(eval_part * len(kept)))
+    perm = torch.randperm(len(kept), generator=torch.Generator().manual_seed(seed))[:n_eval]
+    return kept[perm.numpy()]
+
+
 class DatasetLeHWAM(Dataset):
     """One sample per start frame t of each episode. A chunk is K^0 steps (K^0 actions)."""
 
@@ -52,6 +68,7 @@ class DatasetLeHWAM(Dataset):
             ep_len = f["ep_len"][:].reshape(-1)
             ep_off = f["ep_offset"][:].reshape(-1)
             raw_act = torch.from_numpy(f["action"][:])
+        self.ep_len, self.ep_off = ep_len, ep_off # for split_episodes
         self.h_top = int(ep_len.max()) # normalizes the top-level h (its goal is random in [t+K^n, end of the episode])
         no_nan = raw_act[~torch.isnan(raw_act).any(1)]
         mean, std = no_nan.mean(0), no_nan.std(0)
@@ -89,12 +106,12 @@ class DatasetLeHWAM(Dataset):
         LeWAM splits random frames. Each eval frame then has neighbors 1 step away in the training set, so the
         eval loss is in effect a training loss and cannot show overfitting.
 
+        The episodes come from held_out_episodes, as in scripts/benchmark.py (eval.episodes=val).
+
         Returns:
             train_idx, eval_idx: sample indices. eval_idx covers eval_part of the episodes (at least 1 episode).
         """
-        eps = self.ep_starts.unique()
-        n_eval = max(1, round(eval_part * len(eps)))
-        eval_eps = eps[torch.randperm(len(eps), generator=torch.Generator().manual_seed(seed))[:n_eval]]
+        eval_eps = torch.from_numpy(self.ep_off[held_out_episodes(self.ep_len, self.stride, eval_part, seed)].astype(np.int64))
         is_eval = torch.isin(self.ep_starts, eval_eps)
         return (~is_eval).nonzero()[:, 0].tolist(), is_eval.nonzero()[:, 0].tolist()
 

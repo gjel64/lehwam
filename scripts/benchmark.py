@@ -15,6 +15,12 @@ Usage:
 Long horizon (as in LeWAM):
     eval.random_start=False eval.min_episode_len=101 eval.exec_actions=25 task.goal_offset_steps=H task.eval_budget=2H
 
+Episodes (eval.episodes):
+    all    every episode of data.path_h5p, as in LeWAM. About 90 % of them are training episodes.
+    val    only the held-out episodes of the training (data.eval_part, data.split_seed): the model never saw them.
+           With random_start=False, there can be fewer of them than eval.num_eval: each one is then used once.
+    train  only the training episodes.
+
 Outputs:
     - results.txt, result.json and videos in eval.out_dir (default: outputs/eval/<task>/<inference_type>/)
     - one line in eval.summary_csv, if set (scripts/train_all.sh sets it to checkpoints/results.csv)
@@ -24,6 +30,7 @@ The architecture (model.*, except model.planning) comes from the ckpt if the ckp
 
 import csv
 import json
+import os
 import sys
 import time
 from datetime import datetime
@@ -42,6 +49,7 @@ from stable_worldmodel.data import HDF5Dataset
 from omegaconf import DictConfig, OmegaConf
 from torchvision.transforms import v2 as transforms
 
+from src.data.data import held_out_episodes
 from src.model.lehwam import leHWAM
 from src.eval.policy import LeWAMPolicy
 
@@ -63,11 +71,41 @@ def get_dataset(path, keys_to_cache):
     return HDF5Dataset(path=path, keys_to_load=keys, keys_to_cache=keys_to_cache)
 
 
-def sample_eval_episodes(dataset, num_eval, seed, goal_offset_steps, random_start=True, min_episode_len=0):
+def episode_ids(path, which, stride, eval_part, split_seed):
+    """Episodes that the benchmark can draw from (eval.episodes).
+
+    Args:
+        which: all | val (held-out episodes of the training) | train (training episodes).
+        stride, eval_part, split_seed: K^0, data.eval_part and data.split_seed of the training run.
+
+    Returns:
+        None for all, else the sorted episode_idx of the episodes.
+    """
+    if which == "all":
+        return None
+    with h5py.File(path, "r") as f:
+        ep_len = f["ep_len"][:].reshape(-1)
+        ep_off = f["ep_offset"][:].reshape(-1).astype(np.int64)
+        col = "episode_idx" if "episode_idx" in f else "ep_idx"
+        first_ids = f[col][:].reshape(-1)[ep_off] # episode_idx of the first row of each episode
+    # held_out_episodes gives positions in ep_offset. prepare_pusht.py numbers the episodes 0, 1, ... in this order.
+    assert np.array_equal(first_ids, np.arange(len(ep_off))), f"{col} is not the position in ep_offset: cannot map the held-out episodes"
+    val = held_out_episodes(ep_len, stride, eval_part, split_seed)
+    print(f"[LOG]: {len(val)} held-out episodes of {len(ep_len)} (data.eval_part={eval_part}, data.split_seed={split_seed}), "
+          f"{int((ep_len[val] - stride).sum())} training samples") # = the eval samples of train.log
+    if which == "val":
+        return np.sort(val)
+    if which == "train":
+        return np.setdiff1d(np.nonzero(ep_len > stride)[0], val)
+    raise ValueError(f"eval.episodes must be all, val or train, not {which!r}")
+
+
+def sample_eval_episodes(dataset, num_eval, seed, goal_offset_steps, random_start=True, min_episode_len=0, episode_ids=None):
     """Draw num_eval (episode, start step) pairs with the seed. The goal is goal_offset_steps after the start.
 
     Episodes that are too short to reach the goal are removed. random_start=False keeps only the first frame of
-    each episode (long-horizon protocol). min_episode_len removes the shorter episodes.
+    each episode (long-horizon protocol). min_episode_len removes the shorter episodes. episode_ids, if given, keeps
+    only these episodes. With random_start=False, if no more than num_eval episodes remain, each one is used once.
     The draw is the same as in LeWAM (and LeWM): the same seed gives the same episodes, so the comparison is fair.
 
     Returns:
@@ -84,15 +122,48 @@ def sample_eval_episodes(dataset, num_eval, seed, goal_offset_steps, random_star
     valid = (row_step <= row_len - goal_offset_steps - 1) & (row_len >= min_episode_len)
     if not random_start:
         valid &= row_step == 0 # only the first frame of each episode (long-horizon protocol)
+    if episode_ids is not None:
+        valid &= np.isin(row_ep, episode_ids) # eval.episodes=val: only the episodes that the training never saw
     valid = np.nonzero(valid)[0]
-    assert len(valid) > num_eval, f"only {len(valid)} valid starts for {num_eval} episodes"
 
-    rng = np.random.default_rng(seed)
-    # len(valid) - 1 gives the same draw as LeWAM/LeWM
-    picks = rng.choice(len(valid) - 1 if random_start else len(valid), size=num_eval, replace=False)
-    picks = np.sort(valid[picks]) # sort for the h5 reads
+    if not random_start and len(valid) <= num_eval: # e.g. 50 held-out episodes: no draw, each one once
+        print(f"[LOG]: {len(valid)} episodes for {num_eval} requested: each one is used once")
+        picks = valid
+    else:
+        assert len(valid) > num_eval, f"only {len(valid)} valid starts for {num_eval} episodes"
+        rng = np.random.default_rng(seed)
+        # len(valid) - 1 gives the same draw as LeWAM/LeWM
+        picks = rng.choice(len(valid) - 1 if random_start else len(valid), size=num_eval, replace=False)
+        picks = np.sort(valid[picks]) # sort for the h5 reads
     rows = dataset.get_row_data(picks)
     return rows[col].tolist(), rows["step_idx"].tolist()
+
+
+def upgrade_header(summary, fields):
+    """Return the columns to write in summary_csv.
+
+    A csv from an older benchmark.py can miss a column of fields (episodes). Then the file is rewritten once with the
+    new header, and its rows get the default value (episodes: all, the only protocol before this column).
+
+    Returns:
+        the header of the file (fields if the file is new or was rewritten).
+    """
+    if not summary.exists() or summary.stat().st_size == 0:
+        return fields
+    with summary.open(newline="") as f:
+        reader = csv.DictReader(f)
+        old, rows = list(reader.fieldnames or []), list(reader)
+    if old == fields or not set(old) < set(fields): # same header, or a column would be lost: keep the file as it is
+        return old
+    tmp = summary.with_name(summary.stem + ".tmp.csv")
+    with tmp.open("w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        for r in rows:
+            w.writerow({k: r.get(k) if k in old else ("all" if k == "episodes" else "") for k in fields})
+    os.replace(tmp, summary)
+    print(f"[LOG]: {summary} rewritten with the new columns {[k for k in fields if k not in old]}")
+    return fields
 
 
 # ------------------------------------------------ Benchmark ------------------------------------------------
@@ -123,13 +194,16 @@ def benchmark(cfg : DictConfig):
     print(f"[LOG]: {eval_cfg.ckpt}.pt loaded (epoch {s['epoch']}) | Ks {Ks} | h_max {h_max} | emb_dims {list(model_cfg.emb_dims)}"
           + ("" if "model_cfg" in s else " (architecture from the config : no model_cfg in this ckpt)"))
 
-    # --- Episodes (from the training data, as in LeWAM)
+    # --- Episodes (all: from the training data, as in LeWAM. val: held-out episodes only)
+    which = eval_cfg.get("episodes", "all")
     dataset = get_dataset(ROOT / eval_cfg.dataset_path, list(task_cfg.keys_to_cache))
+    ids = episode_ids(ROOT / eval_cfg.dataset_path, which, stride, cfg.data.eval_part, cfg.data.split_seed)
     episodes, starts = sample_eval_episodes(dataset, eval_cfg.num_eval, cfg.seed, task_cfg.goal_offset_steps,
-                                            eval_cfg.random_start, eval_cfg.min_episode_len)
+                                            eval_cfg.random_start, eval_cfg.min_episode_len, ids)
+    num_eval = len(episodes) # < eval.num_eval if there are not enough held-out episodes
 
     # --- World
-    world = swm.World(**task_cfg.world, num_envs=eval_cfg.num_eval, image_shape=(224, 224),
+    world = swm.World(**task_cfg.world, num_envs=num_eval, image_shape=(224, 224),
                       max_episode_steps=2 * task_cfg.eval_budget) # 2x the budget, as in LeWAM
 
     # --- Policy
@@ -147,7 +221,7 @@ def benchmark(cfg : DictConfig):
         results_path = ROOT / "outputs" / "eval" / task_cfg.name / eval_cfg.inference_type
     results_path.mkdir(parents=True, exist_ok=True)
 
-    print(f"[LOG]: Benchmark starts ------------ {task_cfg.name} | {eval_cfg.inference_type} | {eval_cfg.num_eval} episodes")
+    print(f"[LOG]: Benchmark starts ------------ {task_cfg.name} | {eval_cfg.inference_type} | {num_eval} episodes ({which})")
     start_time = time.time()
     metrics = world.evaluate(
         dataset=dataset,
@@ -174,6 +248,7 @@ def benchmark(cfg : DictConfig):
         "bench": eval_cfg.get("tag") or eval_cfg.inference_type,
         "success_rate": round(float(metrics["success_rate"]), 2),
         "data": Path(eval_cfg.dataset_path).stem,             # pusht125 / pusht200
+        "episodes": which,                                    # all | val (held-out) | train
         "ckpt": eval_cfg.ckpt,
         "epoch": s["epoch"],
         "Ks": " ".join(map(str, Ks)),
@@ -183,20 +258,21 @@ def benchmark(cfg : DictConfig):
         "eval_budget": task_cfg.eval_budget,
         "exec_actions": eval_cfg.exec_actions,
         "random_start": eval_cfg.random_start,
-        "num_eval": eval_cfg.num_eval,
+        "num_eval": num_eval,
         "seed": cfg.seed,
         "time_s": round(wall, 1),
     }
     to_list = lambda o: o.tolist() if hasattr(o, "tolist") else str(o) # JSON fallback for the numpy arrays of metrics (episode_successes, seeds)
     with (results_path / "result.json").open("w") as f:
-        json.dump({**row, "metrics": metrics, "config": OmegaConf.to_container(cfg, resolve=True)}, f, indent=1, default=to_list)
+        json.dump({**row, "episodes_idx": episodes, "start_steps": starts, "metrics": metrics,
+                   "config": OmegaConf.to_container(cfg, resolve=True)}, f, indent=1, default=to_list)
     if eval_cfg.get("summary_csv"):
         summary = ROOT / eval_cfg.summary_csv
         summary.parent.mkdir(parents=True, exist_ok=True)
-        new = not summary.exists() or summary.stat().st_size == 0
+        fields = upgrade_header(summary, list(row))
         with summary.open("a", newline="") as f:
-            w = csv.DictWriter(f, fieldnames=list(row))
-            if new:
+            w = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
+            if summary.stat().st_size == 0:
                 w.writeheader()
             w.writerow(row)
         try: # redraw <run>/plots/bench.png and <root>/plots/bench.png (scripts/plot.py)

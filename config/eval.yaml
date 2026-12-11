@@ -8,6 +8,7 @@ seed: 42
 eval:
   ckpt: "best"                      # best | latest (in data.ckpt_path)
   dataset_path: ${data.path_h5p}    # episodes come from the training data as in LeWAM
+  episodes: "all"                   # all (as in LeWAM) | val (held-out episodes of data.eval_part / data.split_seed) | train
   inference_type: "gradient_based"  # direct_policy | persistent_direct_policy | best-of-K | gradient_based
   num_eval: 200                     # nb of episodes (= nb of envs)
   exec_actions: 5                   # actions executed before replanning (<= 5 for direct_policy)
