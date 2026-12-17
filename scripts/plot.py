@@ -284,17 +284,19 @@ def plot_bench_all(rows, out):
 PAPER_MODELS = [("lewam_1lvl", "LeWAM (1 level)"),
                 ("lehwam_2lvl", "LeHWAM, 2 levels"),
                 ("lehwam_3lvl", "LeHWAM, 3 levels")]
-PAPER_SHORT = [("short_dp", "DP"), ("short_pdp", "PDP"), ("short_gb", "GB")]
-PAPER_LONG = [("long200_dp", "DP"), ("long200_pdp", "PDP"), ("long200_gb", "GB-25"), ("long200_gb5", "GB-5")]
+# inference modes (benchmarks of scripts/train_all.sh). A mode with no result for any of the configs of a figure is not drawn.
+PAPER_SHORT = [("short_dp", "DP"), ("short_pdp", "PDP"), ("short_gb", "GB"), ("short_bok", "BoK")]
+PAPER_LONG = [("long200_dp", "DP"), ("long200_pdp", "PDP"), ("long200_gb", "GB-25"), ("long200_gb5", "GB-5"),
+              ("long200_bok5", "BoK-5")]
 # variants of the ablation figure, top to bottom
 PAPER_ABLATIONS = [("lehwam_3lvl", "3 levels, K = (5, 25, 125)"),
                    ("lehwam_3lvl_detach", "3 levels, z_below detached"),
                    ("lehwam_3lvl_x4", "3 levels, K = (5, 20, 80)"),
                    ("lehwam_2lvl", "2 levels, K = (5, 25)"),
                    ("lehwam_2lvl_k50", "2 levels, K = (5, 50)")]
-PAPER_ABL_MODES = [("long200_dp", "DP"), ("long200_pdp", "PDP"), ("long200_gb5", "GB-5")]
-MODES_NOTE = ("DP: direct policy, PDP: persistent direct policy, GB: gradient-based planning "
-              "(GB-n: n actions executed per replan).")
+PAPER_ABL_MODES = PAPER_LONG
+MODES_NOTE = ("DP: direct policy, PDP: persistent direct policy, GB: gradient-based planning, BoK: best-of-K\n"
+              "(GB-n, BoK-n: n actions executed per replan).")
 EPISODES_TEXT = {"all": "all the episodes of the file (about 90 % seen in training, LeWAM protocol)",
                  "val": "held-out episodes only (never seen in training)",
                  "train": "training episodes only"}
@@ -348,6 +350,11 @@ def _std_line(ax, x, mean, std, horizontal=False):
         (ax.hlines if horizontal else ax.vlines)(x, max(mean - std, 0), min(mean + std, 100), color=INK2, lw=1, zorder=3)
 
 
+def _with_results(res, benches, configs):
+    """The benches that have a result for at least one of the configs (all of them if none has: keeps the layout)."""
+    return [b for b in benches if any(res.get((c, b[0])) for c, _ in configs)] or benches
+
+
 def _n_episodes(n_eval, benches):
     """'200 episodes', '50 / 200 episodes', or 'no result yet' if none of the benches has run."""
     n = sorted({n_eval[b] for b, _ in benches if b in n_eval})
@@ -359,11 +366,12 @@ def plot_paper_main(res, n_eval, subtitle, out):
 
     Bar: mean over the training seeds. Dot: one seed. Line: +- 1 std.
     """
+    panels = [("Short · goal 25 steps later, random start", _with_results(res, PAPER_SHORT, PAPER_MODELS)),
+              ("Long-200 · goal 200 steps later, start of the episode", _with_results(res, PAPER_LONG, PAPER_MODELS))]
     fig, axes = plt.subplots(1, 2, figsize=(7.2, 3.1), sharey=True, layout="constrained",
-                             gridspec_kw={"width_ratios": [len(PAPER_SHORT), len(PAPER_LONG)]})
+                             gridspec_kw={"width_ratios": [len(b) for _, b in panels]})
     colors, w = [SLOT1, SLOT2, SLOT3], 0.26
-    for ax, (title, benches) in zip(axes, [("Short · goal 25 steps later, random start", PAPER_SHORT),
-                                            ("Long-200 · goal 200 steps later, start of the episode", PAPER_LONG)]):
+    for ax, (title, benches) in zip(axes, panels):
         for j, (config, _) in enumerate(PAPER_MODELS):
             for i, (bench, _) in enumerate(benches):
                 vals = res.get((config, bench))
@@ -395,9 +403,11 @@ def plot_paper_main(res, n_eval, subtitle, out):
 
 def plot_paper_ablations(res, n_eval, subtitle, out):
     """Long-200 success rate of each variant, one panel per inference mode. Dashed line: LeWAM mean."""
-    fig, axes = plt.subplots(1, len(PAPER_ABL_MODES), figsize=(7.2, 2.7), sharey=True, layout="constrained")
+    modes = _with_results(res, PAPER_ABL_MODES, PAPER_ABLATIONS)
+    fig, axes = plt.subplots(1, len(modes), figsize=(7.2, 2.7), sharey=True, layout="constrained", squeeze=False)
+    axes = axes[0]
     y = -np.arange(len(PAPER_ABLATIONS))
-    for ax, (bench, label) in zip(axes, PAPER_ABL_MODES):
+    for ax, (bench, label) in zip(axes, modes):
         for k, (config, _) in enumerate(PAPER_ABLATIONS):
             vals = res.get((config, bench))
             if not vals:
@@ -413,19 +423,22 @@ def plot_paper_ablations(res, n_eval, subtitle, out):
                         fontsize=7, color=INK2, va="center")
         ax.set_title(label, fontsize=8.5)
         ax.set_xlim(0, 100)
-        ax.set_xticks(range(0, 101, 25))
+        ax.set_xticks(range(0, 101, 50))
+        ax.set_xticks([25, 75], minor=True)          # grid lines without labels: the narrow panels have no room for them
         ax.set_xlabel("success rate (%)", fontsize=8)
+        ax.grid(axis="x", which="both")
         ax.grid(axis="y", visible=False)
         ax.tick_params(axis="y", length=0)
+        ax.tick_params(axis="x", which="minor", length=0)
     n_max = max((len(v) for v in res.values()), default=0) # seeds of the most complete config
     names = []
     for config, name in PAPER_ABLATIONS:
-        n = max((len(res.get((config, b), {})) for b, _ in PAPER_ABL_MODES), default=0)
+        n = max((len(res.get((config, b), {})) for b, _ in modes), default=0)
         names.append(f"{name}\n" + (f"{n} of {n_max} seeds" if n < n_max else f"{n} seeds"))
     axes[0].set_yticks(y, names, fontsize=8)
     axes[0].set_ylim(y[-1] - 0.8, 0.5)
     fig.suptitle(f"Long-200 ablations · goal 200 steps later, start of the episode · "
-                 f"{_n_episodes(n_eval, PAPER_ABL_MODES)}", x=0.0, ha="left", fontsize=9, color=INK)
+                 f"{_n_episodes(n_eval, modes)}", x=0.0, ha="left", fontsize=9, color=INK)
     fig.text(0.0, -0.02, f"{subtitle}\nBar: mean over training seeds, line: ± 1 std, dot: one seed. Dashed: LeWAM mean.\n"
              f"{MODES_NOTE}", fontsize=6.8, color=MUTED, va="top")
     _save(fig, out, dpi=220, pdf=True)

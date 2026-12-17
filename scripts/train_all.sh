@@ -68,6 +68,7 @@ SEEDS=(42 0 1)
 # benchmarks of every finished run: "name | overrides of config/eval.yaml". The overrides of the run are passed too.
 # short: LeWAM protocol (goal 25 steps later, 50 actions). long200: start at frame 0, goal 200 steps later.
 # long200_gb: 25 actions per replan (LeWAM long protocol). long200_gb5: 5 actions per replan, closed loop as the DP.
+# bok: best-of-K (K = model.planning.k plans, the one whose latent rollout ends closest to the goal), 5 actions per replan.
 # val_*: the same benchmarks on the held-out episodes only (data.split_seed: 50 of the 505 episodes of pusht200), never
 # seen in training. long200 then uses each of them once (50 envs). val_*_latest: with latest.pt, which no val loss selected.
 BENCH_COMMON=(
@@ -83,6 +84,8 @@ BENCHS=(
   "long200_pdp  | eval.inference_type=persistent_direct_policy $LONG"
   "long200_gb   | eval.inference_type=gradient_based           $LONG eval.exec_actions=25"
   "long200_gb5  | eval.inference_type=gradient_based           $LONG eval.exec_actions=5"
+  "short_bok    | eval.inference_type=best-of-K"
+  "long200_bok5 | eval.inference_type=best-of-K                $LONG eval.exec_actions=5"
   "val_short_dp           | eval.inference_type=direct_policy            $VAL"
   "val_short_pdp          | eval.inference_type=persistent_direct_policy $VAL"
   "val_short_gb           | eval.inference_type=gradient_based           $VAL"
@@ -90,6 +93,8 @@ BENCHS=(
   "val_long200_pdp        | eval.inference_type=persistent_direct_policy $LONG $VAL"
   "val_long200_gb         | eval.inference_type=gradient_based           $LONG eval.exec_actions=25 $VAL"
   "val_long200_gb5        | eval.inference_type=gradient_based           $LONG eval.exec_actions=5 $VAL"
+  "val_short_bok          | eval.inference_type=best-of-K                $VAL"
+  "val_long200_bok5       | eval.inference_type=best-of-K                $LONG eval.exec_actions=5 $VAL"
   "val_short_dp_latest    | eval.inference_type=direct_policy            $VAL eval.ckpt=latest"
   "val_short_pdp_latest   | eval.inference_type=persistent_direct_policy $VAL eval.ckpt=latest"
   "val_short_gb_latest    | eval.inference_type=gradient_based           $VAL eval.ckpt=latest"
